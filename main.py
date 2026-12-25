@@ -3,6 +3,7 @@ import re
 import shutil
 import asyncio
 import json
+import csv
 import base64
 import zipfile
 import requests
@@ -15,7 +16,7 @@ import random
 import html
 from collections import Counter
 from urllib.parse import urlparse, quote, unquote
-from datetime import datetime
+from datetime import datetime, timedelta
 import redis.asyncio as redis
 from concurrent.futures import ThreadPoolExecutor
 from aiohttp import web
@@ -1040,6 +1041,655 @@ async def build_phone_to_link_map() -> dict:
     except Exception:
         pass
     return phone_to_latest_link
+
+
+# ==========================================
+# گزارش پیشرفته و خروجی لینک‌های ساخته‌شده توسط کاربران
+# ==========================================
+def extract_link_id_from_url(url: str) -> str:
+    if url and "/acc/" in url:
+        return url.split("/acc/")[-1].split("?")[0].strip()
+    return ""
+
+
+def parse_log_datetime(dt_str: str):
+    if not dt_str:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return datetime.strptime(str(dt_str).strip(), fmt)
+        except Exception:
+            continue
+    return None
+
+
+def sanitize_filename_part(text: str, max_len: int = 28) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]+', '_', str(text or '').strip())
+    cleaned = re.sub(r'\s+', '_', cleaned).strip('._ ')
+    if not cleaned:
+        return "user"
+    return cleaned[:max_len]
+
+
+def _csv_safe(value) -> str:
+    s = "" if value is None else str(value)
+    if s and s[0] in ('=', '+', '-', '@', '\t', '\r'):
+        return "'" + s
+    return s
+
+
+def get_user_report_filters(user_data: dict) -> dict:
+    period = user_data.get('users_rep_period', 'all')
+    if period not in ('all', 'today', '7d', '30d'):
+        period = 'all'
+    status = user_data.get('users_rep_status', 'all')
+    if status not in ('all', 'active', 'inactive'):
+        status = 'all'
+    dedup = bool(user_data.get('users_rep_dedup', False))
+    return {'period': period, 'status': status, 'dedup': dedup}
+
+
+def format_user_report_filter_labels(filters: dict) -> dict:
+    period_map = {
+        'all': 'همه زمان‌ها',
+        'today': 'امروز',
+        '7d': '۷ روز گذشته',
+        '30d': '۳۰ روز گذشته'
+    }
+    status_map = {
+        'all': 'همه (فعال و حذف‌شده)',
+        'active': 'فقط فعال',
+        'inactive': 'فقط حذف‌شده'
+    }
+    return {
+        'period': period_map.get(filters.get('period', 'all'), 'همه زمان‌ها'),
+        'status': status_map.get(filters.get('status', 'all'), 'همه (فعال و حذف‌شده)'),
+        'dedup': 'فقط آخرین لینک هر شماره' if filters.get('dedup') else 'همه رکوردها (با تکراری‌ها)'
+    }
+
+
+async def load_and_analyze_user_links(filters: dict = None, target_tg_id: str = None) -> dict:
+    """خواندن global_link_logs، بررسی وضعیت فعال بودن لینک‌ها با Pipeline، اعمال فیلترها و گروه‌بندی بر اساس کاربر."""
+    filters = filters or {'period': 'all', 'status': 'all', 'dedup': False}
+    period = filters.get('period', 'all')
+    status_filter = filters.get('status', 'all')
+    dedup = bool(filters.get('dedup', False))
+
+    raw_logs = await redis_client.lrange("global_link_logs", 0, -1)
+    parsed_entries = []
+    unique_link_ids = set()
+    all_user_ids_raw = set()
+
+    for idx, item in enumerate(raw_logs):
+        try:
+            entry = json.loads(item)
+            if not isinstance(entry, dict):
+                continue
+        except Exception:
+            continue
+
+        tg_id_str = str(entry.get("tg_id", "0"))
+        all_user_ids_raw.add(tg_id_str)
+        link = str(entry.get("link") or "").strip()
+        link_id = extract_link_id_from_url(link)
+        if link_id:
+            unique_link_ids.add(link_id)
+
+        created_at = str(entry.get("created_at") or "").strip()
+        parsed_entries.append({
+            "idx": idx,
+            "tg_id": tg_id_str,
+            "tg_name": str(entry.get("tg_name") or "نامشخص"),
+            "tg_user": str(entry.get("tg_user") or "").lstrip('@'),
+            "phone": clean_digits(str(entry.get("phone") or "")) or "نامشخص",
+            "link": link,
+            "link_id": link_id,
+            "tag": str(entry.get("tag") or "").strip(),
+            "created_at": created_at,
+            "dt": parse_log_datetime(created_at),
+        })
+
+    # بررسی دسته‌ای (Pipeline) سلامت لینک‌ها در Redis بدون فشار به سرور
+    link_exists_map = {}
+    unique_ids_list = list(unique_link_ids)
+    chunk_size = 500
+    for i in range(0, len(unique_ids_list), chunk_size):
+        chunk = unique_ids_list[i:i + chunk_size]
+        try:
+            pipe = redis_client.pipeline(transaction=False)
+            for lid in chunk:
+                pipe.exists(f"acc_link:{lid}")
+            results = await pipe.execute()
+            for lid, exists_val in zip(chunk, results):
+                link_exists_map[lid] = bool(exists_val)
+        except Exception as e:
+            logging.error(f"Pipeline exists error in load_and_analyze_user_links: {e}")
+            for lid in chunk:
+                link_exists_map[lid] = False
+
+    now = datetime.now()
+    today_date = now.date()
+    week_cutoff = now - timedelta(days=7)
+    month_cutoff = now - timedelta(days=30)
+
+    # غنی‌سازی وضعیت لینک و اعمال فیلترهای کاربر، زمان و وضعیت
+    filtered_entries = []
+    for rec in parsed_entries:
+        lid = rec["link_id"]
+        is_active = bool(lid and link_exists_map.get(lid, False))
+        rec["is_active"] = is_active
+        rec["status_label"] = "فعال" if is_active else "حذف‌شده"
+
+        if target_tg_id is not None and rec["tg_id"] != str(target_tg_id):
+            continue
+
+        dt = rec["dt"]
+        if period == 'today':
+            if not dt or dt.date() != today_date:
+                continue
+        elif period == '7d':
+            if not dt or dt < week_cutoff:
+                continue
+        elif period == '30d':
+            if not dt or dt < month_cutoff:
+                continue
+
+        if status_filter == 'active' and not is_active:
+            continue
+        if status_filter == 'inactive' and is_active:
+            continue
+
+        filtered_entries.append(rec)
+
+    # مرتب‌سازی از جدیدترین به قدیمی‌ترین برای نمایش و یکتاسازی صحیح (نگهداری آخرین لینک هر شماره)
+    filtered_entries.sort(
+        key=lambda r: (r["dt"] or datetime.min, r["idx"]),
+        reverse=True
+    )
+
+    if dedup:
+        seen_keys = set()
+        deduped = []
+        for rec in filtered_entries:
+            d_key = rec["phone"] if rec["phone"] and rec["phone"] != "نامشخص" else rec["link"]
+            if not d_key or d_key in seen_keys:
+                continue
+            seen_keys.add(d_key)
+            deduped.append(rec)
+        filtered_entries = deduped
+
+    # نگهداری آخرین نام/یوزرنیم ثبت‌شده برای هر کاربر از روی کل لاگ‌ها
+    latest_user_meta = {}
+    for rec in sorted(parsed_entries, key=lambda r: (r["dt"] or datetime.min, r["idx"])):
+        latest_user_meta[rec["tg_id"]] = {
+            "name": rec["tg_name"],
+            "username": rec["tg_user"]
+        }
+
+    # گروه‌بندی بر اساس کاربر
+    users_map = {}
+    unique_phones_global = set()
+    active_global = 0
+    inactive_global = 0
+    today_global = 0
+    week_global = 0
+
+    for rec in filtered_entries:
+        uid = rec["tg_id"]
+        if uid not in users_map:
+            meta = latest_user_meta.get(uid, {"name": rec["tg_name"], "username": rec["tg_user"]})
+            users_map[uid] = {
+                "tg_id": uid,
+                "name": meta["name"],
+                "username": meta["username"],
+                "links": [],
+                "phones_set": set(),
+                "tags_set": set(),
+                "active_count": 0,
+                "inactive_count": 0,
+                "today_count": 0,
+                "week_count": 0,
+                "first_at": "",
+                "last_at": "",
+            }
+
+        u = users_map[uid]
+        u["links"].append(rec)
+        if rec["phone"] and rec["phone"] != "نامشخص":
+            u["phones_set"].add(rec["phone"])
+            unique_phones_global.add(rec["phone"])
+        if rec["tag"]:
+            u["tags_set"].add(rec["tag"])
+
+        if rec["is_active"]:
+            u["active_count"] += 1
+            active_global += 1
+        else:
+            u["inactive_count"] += 1
+            inactive_global += 1
+
+        dt = rec["dt"]
+        if dt:
+            if dt.date() == today_date:
+                u["today_count"] += 1
+                today_global += 1
+            if dt >= week_cutoff:
+                u["week_count"] += 1
+                week_global += 1
+
+    users_list = []
+    for u in users_map.values():
+        dated = [r["created_at"] for r in u["links"] if r["created_at"]]
+        u["total"] = len(u["links"])
+        u["unique_phones"] = len(u["phones_set"])
+        u["tags"] = sorted(u["tags_set"])
+        u["first_at"] = min(dated) if dated else "-"
+        u["last_at"] = max(dated) if dated else "-"
+        u.pop("phones_set", None)
+        u.pop("tags_set", None)
+        users_list.append(u)
+
+    users_list.sort(key=lambda x: (x["total"], x["last_at"]), reverse=True)
+
+    return {
+        "generated_at": now.strftime("%Y-%m-%d %H:%M:%S"),
+        "filters": filters,
+        "summary": {
+            "raw_total": len(parsed_entries),
+            "raw_users_count": len(all_user_ids_raw),
+            "total_links": len(filtered_entries),
+            "total_users": len(users_list),
+            "unique_phones": len(unique_phones_global),
+            "active_links": active_global,
+            "inactive_links": inactive_global,
+            "today_links": today_global,
+            "week_links": week_global,
+        },
+        "users": users_list,
+        "entries": filtered_entries,
+    }
+
+
+def _serialize_report_entries(entries: list) -> list:
+    out = []
+    for r in entries:
+        out.append({
+            "tg_id": r["tg_id"],
+            "tg_name": r["tg_name"],
+            "tg_user": r["tg_user"],
+            "phone": r["phone"],
+            "link": r["link"],
+            "link_id": r["link_id"],
+            "status": r["status_label"],
+            "is_active": r["is_active"],
+            "tag": r["tag"],
+            "created_at": r["created_at"],
+        })
+    return out
+
+
+def build_user_links_txt(analysis: dict, scope_user: dict = None) -> tuple:
+    labels = format_user_report_filter_labels(analysis["filters"])
+    s = analysis["summary"]
+    ts = int(time.time())
+    users = [scope_user] if scope_user else analysis["users"]
+
+    title = (
+        f"گزارش کامل لینک‌های کاربر: {scope_user['name']} ({scope_user['tg_id']})"
+        if scope_user else
+        "گزارش جامع و تفکیک‌شده لینک‌های ساخته‌شده توسط کاربران"
+    )
+    lines = [
+        title,
+        "=" * 65,
+        f"تاریخ تولید گزارش: {analysis['generated_at']}",
+        f"بازه زمانی: {labels['period']}",
+        f"فیلتر وضعیت لینک: {labels['status']}",
+        f"حالت یکتاسازی: {labels['dedup']}",
+        f"تعداد کاربران: {len(users)} | تعداد لینک‌ها: {s['total_links']} | شماره‌های یکتا: {s['unique_phones']}",
+        f"فعال: {s['active_links']} | حذف‌شده: {s['inactive_links']} | امروز: {s['today_links']} | ۷ روز اخیر: {s['week_links']}",
+        "=" * 65,
+        ""
+    ]
+
+    for u_idx, u in enumerate(users, 1):
+        uname_str = f" (@{u['username']})" if u['username'] else ""
+        tags_str = ", ".join(u["tags"]) if u["tags"] else "ندارد"
+        lines.extend([
+            f"[{u_idx}] کاربر: {u['name']}{uname_str}",
+            f"آیدی عددی: {u['tg_id']}",
+            f"کل لینک‌ها: {u['total']} | شماره‌های یکتا: {u['unique_phones']} | فعال: {u['active_count']} | حذف‌شده: {u['inactive_count']}",
+            f"امروز: {u['today_count']} | ۷ روز اخیر: {u['week_count']} | اولین: {u['first_at']} | آخرین: {u['last_at']}",
+            f"برچسب‌ها: {tags_str}",
+            "-" * 55,
+        ])
+        for i, rec in enumerate(u["links"], 1):
+            st_icon = "✅ فعال" if rec["is_active"] else "❌ حذف‌شده"
+            tag_part = f" | برچسب: {rec['tag']}" if rec["tag"] else ""
+            dt_part = rec["created_at"] or "-"
+            lines.append(f"  {i}. [{st_icon}] {rec['phone']} | {dt_part}{tag_part}")
+            lines.append(f"     {rec['link']}")
+        lines.extend(["", "=" * 65, ""])
+
+    content = "\n".join(lines).encode('utf-8')
+    if scope_user:
+        safe_u = sanitize_filename_part(scope_user["name"])
+        fname = f"User_Links_{safe_u}_{scope_user['tg_id']}_{ts}.txt"
+        caption = (
+            f"📄 <b>گزارش کامل لینک‌های {html.escape(scope_user['name'])}</b>\n"
+            f"🔢 تعداد: <code>{scope_user['total']}</code> | فعال: <code>{scope_user['active_count']}</code> | حذف‌شده: <code>{scope_user['inactive_count']}</code>\n"
+            f"🗂 فیلتر: {labels['period']} • {labels['status']}"
+        )
+    else:
+        fname = f"Users_Links_Full_{ts}.txt"
+        caption = (
+            f"📄 <b>گزارش کامل لینک‌های کاربران</b>\n"
+            f"👥 کاربران: <code>{len(users)}</code> | 🔗 لینک‌ها: <code>{s['total_links']}</code> | ✅ فعال: <code>{s['active_links']}</code>\n"
+            f"🗂 فیلتر: {labels['period']} • {labels['status']} • {labels['dedup']}"
+        )
+    return io.BytesIO(content), fname, caption
+
+
+def build_user_links_only_txt(analysis: dict, scope_user: dict = None) -> tuple:
+    labels = format_user_report_filter_labels(analysis["filters"])
+    ts = int(time.time())
+    entries = scope_user["links"] if scope_user else analysis["entries"]
+    urls = [r["link"] for r in entries if r.get("link")]
+    content = "\n".join(urls).encode('utf-8')
+
+    if scope_user:
+        safe_u = sanitize_filename_part(scope_user["name"])
+        fname = f"Links_Only_{safe_u}_{scope_user['tg_id']}_{ts}.txt"
+        caption = (
+            f"🔗 <b>فایل خام لینک‌های {html.escape(scope_user['name'])}</b>\n"
+            f"🔢 تعداد: <code>{len(urls)}</code> لینک\n"
+            f"🗂 فیلتر: {labels['period']} • {labels['status']} • {labels['dedup']}"
+        )
+    else:
+        fname = f"All_Users_Links_Only_{ts}.txt"
+        caption = (
+            f"🔗 <b>فایل خام لینک‌های کاربران (آماده کپی/چک دسته‌ای)</b>\n"
+            f"🔢 تعداد: <code>{len(urls)}</code> لینک\n"
+            f"🗂 فیلتر: {labels['period']} • {labels['status']} • {labels['dedup']}"
+        )
+    return io.BytesIO(content), fname, caption
+
+
+def build_user_links_csv(analysis: dict, scope_user: dict = None) -> tuple:
+    labels = format_user_report_filter_labels(analysis["filters"])
+    ts = int(time.time())
+    entries = scope_user["links"] if scope_user else analysis["entries"]
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([
+        "ردیف",
+        "نام کاربر",
+        "یوزرنیم",
+        "آیدی تلگرام",
+        "شماره موبایل",
+        "لینک",
+        "وضعیت لینک",
+        "برچسب",
+        "تاریخ و ساعت ساخت"
+    ])
+    for i, r in enumerate(entries, 1):
+        writer.writerow([
+            i,
+            _csv_safe(r["tg_name"]),
+            _csv_safe(r["tg_user"]),
+            _csv_safe(r["tg_id"]),
+            _csv_safe(r["phone"]),
+            _csv_safe(r["link"]),
+            _csv_safe(r["status_label"]),
+            _csv_safe(r["tag"] or "بدون برچسب"),
+            _csv_safe(r["created_at"] or "-"),
+        ])
+
+    # utf-8-sig (BOM) تا اکسل متن فارسی را بدون به‌هم‌ریختگی باز کند
+    content = buf.getvalue().encode('utf-8-sig')
+    if scope_user:
+        safe_u = sanitize_filename_part(scope_user["name"])
+        fname = f"User_Links_{safe_u}_{scope_user['tg_id']}_{ts}.csv"
+        caption = (
+            f"📊 <b>خروجی CSV (اکسل) کاربر {html.escape(scope_user['name'])}</b>\n"
+            f"🔢 ردیف‌ها: <code>{len(entries)}</code> | فیلتر: {labels['period']} • {labels['status']}"
+        )
+    else:
+        fname = f"Users_Links_Advanced_{ts}.csv"
+        caption = (
+            f"📊 <b>خروجی پیشرفته CSV (سازگار با Excel)</b>\n"
+            f"👥 کاربران: <code>{analysis['summary']['total_users']}</code> | 🔢 ردیف‌ها: <code>{len(entries)}</code>\n"
+            f"🗂 فیلتر: {labels['period']} • {labels['status']} • {labels['dedup']}"
+        )
+    return io.BytesIO(content), fname, caption
+
+
+def build_user_links_json(analysis: dict, scope_user: dict = None) -> tuple:
+    labels = format_user_report_filter_labels(analysis["filters"])
+    ts = int(time.time())
+    users = [scope_user] if scope_user else analysis["users"]
+
+    users_payload = []
+    for u in users:
+        users_payload.append({
+            "tg_id": u["tg_id"],
+            "name": u["name"],
+            "username": u["username"],
+            "stats": {
+                "total": u["total"],
+                "unique_phones": u["unique_phones"],
+                "active": u["active_count"],
+                "inactive": u["inactive_count"],
+                "today": u["today_count"],
+                "last_7d": u["week_count"],
+                "first_at": u["first_at"],
+                "last_at": u["last_at"],
+                "tags": u["tags"],
+            },
+            "links": _serialize_report_entries(u["links"]),
+        })
+
+    payload = {
+        "generated_at": analysis["generated_at"],
+        "filters": {
+            **analysis["filters"],
+            "labels": labels,
+        },
+        "summary": analysis["summary"],
+        "users": users_payload,
+    }
+    content = json.dumps(payload, indent=2, ensure_ascii=False).encode('utf-8')
+    if scope_user:
+        safe_u = sanitize_filename_part(scope_user["name"])
+        fname = f"User_Links_{safe_u}_{scope_user['tg_id']}_{ts}.json"
+        caption = (
+            f"🧾 <b>خروجی JSON کاربر {html.escape(scope_user['name'])}</b>\n"
+            f"🔢 لینک‌ها: <code>{scope_user['total']}</code> | فیلتر: {labels['period']} • {labels['status']}"
+        )
+    else:
+        fname = f"Users_Links_Structured_{ts}.json"
+        caption = (
+            f"🧾 <b>خروجی JSON ساختاریافته کل کاربران</b>\n"
+            f"👥 کاربران: <code>{len(users)}</code> | 🔗 لینک‌ها: <code>{analysis['summary']['total_links']}</code>\n"
+            f"🗂 فیلتر: {labels['period']} • {labels['status']} • {labels['dedup']}"
+        )
+    return io.BytesIO(content), fname, caption
+
+
+def build_user_links_zip(analysis: dict) -> tuple:
+    labels = format_user_report_filter_labels(analysis["filters"])
+    ts = int(time.time())
+    zip_buf = io.BytesIO()
+
+    full_txt_buf, _, _ = build_user_links_txt(analysis)
+    all_links_buf, _, _ = build_user_links_only_txt(analysis)
+    all_csv_buf, _, _ = build_user_links_csv(analysis)
+    all_json_buf, _, _ = build_user_links_json(analysis)
+
+    with zipfile.ZipFile(zip_buf, mode='w', compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("00_Summary_Report.txt", full_txt_buf.getvalue())
+        zf.writestr("00_All_Links_Only.txt", all_links_buf.getvalue())
+        zf.writestr("00_All_Links.csv", all_csv_buf.getvalue())
+        zf.writestr("00_Full_Data.json", all_json_buf.getvalue())
+
+        for u in analysis["users"]:
+            safe_u = sanitize_filename_part(u["name"])
+            folder = f"users/{safe_u}_{u['tg_id']}"
+            u_txt, _, _ = build_user_links_txt(analysis, scope_user=u)
+            u_links, _, _ = build_user_links_only_txt(analysis, scope_user=u)
+            u_csv, _, _ = build_user_links_csv(analysis, scope_user=u)
+            zf.writestr(f"{folder}/report.txt", u_txt.getvalue())
+            zf.writestr(f"{folder}/links_only.txt", u_links.getvalue())
+            zf.writestr(f"{folder}/links.csv", u_csv.getvalue())
+
+    zip_buf.seek(0)
+    fname = f"Users_Links_Package_{ts}.zip"
+    caption = (
+        f"📦 <b>پکیج کامل تفکیکی لینک‌های کاربران (ZIP)</b>\n"
+        f"👥 شامل پوشه اختصاصی برای <code>{analysis['summary']['total_users']}</code> کاربر\n"
+        f"🔗 مجموع لینک‌ها: <code>{analysis['summary']['total_links']}</code> | فایل‌ها: TXT, Links, CSV, JSON\n"
+        f"🗂 فیلتر: {labels['period']} • {labels['status']} • {labels['dedup']}"
+    )
+    return zip_buf, fname, caption
+
+
+def format_users_report_overview_text(analysis: dict) -> str:
+    s = analysis["summary"]
+    labels = format_user_report_filter_labels(analysis["filters"])
+    lines = [
+        "👥 <b>گزارش پیشرفته کارکرد و لینک‌های کاربران</b>",
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"🔢 <b>کل لینک‌های منطبق:</b> <code>{s['total_links']}</code> (از <code>{s['raw_total']}</code> کل لاگ)",
+        f"👤 <b>کاربران:</b> <code>{s['total_users']}</code> | 📱 <b>شماره‌های یکتا:</b> <code>{s['unique_phones']}</code>",
+        f"✅ <b>لینک‌های فعال:</b> <code>{s['active_links']}</code> | ❌ <b>حذف‌شده:</b> <code>{s['inactive_links']}</code>",
+        f"📅 <b>امروز:</b> <code>{s['today_links']}</code> | <b>۷ روز اخیر:</b> <code>{s['week_links']}</code>",
+        "────────────────────",
+        f"🔎 <b>بازه:</b> {labels['period']}",
+        f"📡 <b>وضعیت:</b> {labels['status']}",
+        f"🧹 <b>یکتاسازی:</b> {labels['dedup']}",
+    ]
+
+    if analysis["users"]:
+        lines.append("\n🏆 <b>برترین کاربران در فیلتر فعلی:</b>")
+        for idx, u in enumerate(analysis["users"][:8], 1):
+            uname = f" (@{html.escape(u['username'])})" if u['username'] else ""
+            lines.append(
+                f"{idx}. <b>{html.escape(u['name'])}</b>{uname} — "
+                f"<code>{u['total']}</code> لینک (فعال: <code>{u['active_count']}</code>)"
+            )
+        if len(analysis["users"]) > 8:
+            lines.append(f"<i>... و {len(analysis['users']) - 8} کاربر دیگر (از بخش انتخاب کاربر خاص)</i>")
+    else:
+        lines.append("\n⚠️ <i>با فیلترهای انتخابی هیچ لینکی یافت نشد.</i>")
+
+    return "\n".join(lines)
+
+
+def get_users_report_keyboard(filters: dict) -> InlineKeyboardMarkup:
+    p = filters.get('period', 'all')
+    st = filters.get('status', 'all')
+    dedup = bool(filters.get('dedup', False))
+
+    st_label = {'all': 'همه', 'active': 'فعال ✅', 'inactive': 'حذف‌شده ❌'}.get(st, 'همه')
+    dedup_label = 'یکتا: روشن ✅' if dedup else 'یکتا: خاموش'
+
+    def _p_btn(code, text):
+        return InlineKeyboardButton(f"• {text} •" if p == code else text, callback_data=f"urep_period_{code}")
+
+    return InlineKeyboardMarkup([
+        [_p_btn('all', 'همه'), _p_btn('today', 'امروز'), _p_btn('7d', '۷ روز'), _p_btn('30d', '۳۰ روز')],
+        [
+            InlineKeyboardButton(f"وضعیت: {st_label}", callback_data="urep_cycle_status"),
+            InlineKeyboardButton(dedup_label, callback_data="urep_toggle_dedup"),
+        ],
+        [
+            InlineKeyboardButton("📄 گزارش کامل (TXT)", callback_data="urep_exp_txt"),
+            InlineKeyboardButton("🔗 فقط لینک‌ها (TXT)", callback_data="urep_exp_links"),
+        ],
+        [
+            InlineKeyboardButton("📊 خروجی CSV (اکسل)", callback_data="urep_exp_csv"),
+            InlineKeyboardButton("🧾 خروجی JSON", callback_data="urep_exp_json"),
+        ],
+        [
+            InlineKeyboardButton("📦 پکیج هر کاربر (ZIP)", callback_data="urep_exp_zip"),
+            InlineKeyboardButton("👤 انتخاب کاربر خاص", callback_data="urep_users_0"),
+        ],
+        [
+            InlineKeyboardButton("🔄 بروزرسانی آمار", callback_data="admin_users_report"),
+            InlineKeyboardButton("🔙 بازگشت به داشبورد", callback_data="admin_panel"),
+        ]
+    ])
+
+
+def build_user_list_keyboard(users_list: list, page: int, per_page: int = 8) -> InlineKeyboardMarkup:
+    total = len(users_list)
+    total_pages = max((total + per_page - 1) // per_page, 1)
+    page = max(0, min(page, total_pages - 1))
+    chunk = users_list[page * per_page:(page + 1) * per_page]
+
+    kb = []
+    for u in chunk:
+        short_name = (u["name"] or "نامشخص")[:20]
+        label = f"👤 {short_name} — {u['total']} لینک"
+        kb.append([InlineKeyboardButton(label, callback_data=f"urep_user_{u['tg_id']}")])
+
+    if total_pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("◀️ قبلی", callback_data=f"urep_users_{page - 1}"))
+        nav.append(InlineKeyboardButton(f"{page + 1}/{total_pages}", callback_data=f"urep_users_{page}"))
+        if page < total_pages - 1:
+            nav.append(InlineKeyboardButton("بعدی ▶️", callback_data=f"urep_users_{page + 1}"))
+        kb.append(nav)
+
+    kb.append([InlineKeyboardButton("🔙 بازگشت به گزارش کاربران", callback_data="admin_users_report")])
+    return InlineKeyboardMarkup(kb)
+
+
+def format_single_user_card_text(u: dict, filters: dict) -> str:
+    labels = format_user_report_filter_labels(filters)
+    uname = f"@{html.escape(u['username'])}" if u['username'] else "ندارد"
+    tags_str = html.escape(", ".join(u["tags"])) if u["tags"] else "ندارد"
+
+    lines = [
+        f"👤 <b>جزئیات لینک‌های کاربر: {html.escape(u['name'])}</b>",
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"🆔 <b>آیدی عددی:</b> <code>{html.escape(u['tg_id'])}</code>",
+        f"🔗 <b>یوزرنیم:</b> {uname}",
+        f"🔢 <b>تعداد لینک (در فیلتر فعلی):</b> <code>{u['total']}</code>",
+        f"📱 <b>شماره‌های یکتا:</b> <code>{u['unique_phones']}</code>",
+        f"✅ <b>فعال:</b> <code>{u['active_count']}</code> | ❌ <b>حذف‌شده:</b> <code>{u['inactive_count']}</code>",
+        f"📅 <b>امروز:</b> <code>{u['today_count']}</code> | <b>۷ روز اخیر:</b> <code>{u['week_count']}</code>",
+        f"🕒 <b>اولین / آخرین:</b> <code>{html.escape(u['first_at'])}</code> تا <code>{html.escape(u['last_at'])}</code>",
+        f"🏷 <b>برچسب‌ها:</b> {tags_str}",
+        f"🔎 <b>فیلتر فعال:</b> {labels['period']} • {labels['status']} • {labels['dedup']}",
+    ]
+
+    if u["links"]:
+        lines.append("\n📌 <b>پیش‌نمایش آخرین لینک‌ها:</b>")
+        for i, rec in enumerate(u["links"][:3], 1):
+            st_icon = "✅" if rec["is_active"] else "❌"
+            lines.append(f"{i}. {st_icon} <code>{html.escape(rec['phone'])}</code> ({html.escape(rec['created_at'] or '-')})\n{html.escape(rec['link'])}")
+    return "\n".join(lines)
+
+
+def get_single_user_keyboard(uid: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📨 ارسال مستقیم لینک‌های کاربر", callback_data=f"urep_uexp_send_{uid}")],
+        [
+            InlineKeyboardButton("📄 گزارش کامل (TXT)", callback_data=f"urep_uexp_txt_{uid}"),
+            InlineKeyboardButton("🔗 فقط لینک‌ها (TXT)", callback_data=f"urep_uexp_links_{uid}"),
+        ],
+        [
+            InlineKeyboardButton("📊 خروجی CSV", callback_data=f"urep_uexp_csv_{uid}"),
+            InlineKeyboardButton("🧾 خروجی JSON", callback_data=f"urep_uexp_json_{uid}"),
+        ],
+        [
+            InlineKeyboardButton("👤 لیست کاربران", callback_data="urep_users_0"),
+            InlineKeyboardButton("🔙 منوی گزارش", callback_data="admin_users_report"),
+        ]
+    ])
 
 
 async def ensure_permanent_link_for_db_account(phone: str, old_acc: str, access_token: str, old_ref: str, refresh_token: str, phone_to_latest_link: dict) -> str:
@@ -3645,7 +4295,7 @@ def get_admin_keyboard(active_tag_name=None):
         ],
         [
             InlineKeyboardButton("⏰ زمان‌بندی نوسازی خودکار", callback_data="admin_auto_refresh_menu"),
-            InlineKeyboardButton("👥 کارکرد کاربران", callback_data="admin_users_report")
+            InlineKeyboardButton("👥 کارکرد و لینک‌های کاربران", callback_data="admin_users_report")
         ],
         [
             InlineKeyboardButton("🎫 چکر تخفیف کل دیتابیس", callback_data="admin_check_discounts"),
@@ -4339,33 +4989,184 @@ async def core_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await context.bot.send_message(chat_id=user_id, text=f"❌ خطا در دریافت اطلاعات حافظه Redis:\n<code>{html.escape(str(e))}</code>", parse_mode='HTML')
 
     elif data == "admin_users_report":
-        raw_logs = await redis_client.lrange("global_link_logs", 0, -1)
-        if not raw_logs:
+        filters = get_user_report_filters(context.user_data)
+        analysis = await load_and_analyze_user_links(filters=filters)
+        if analysis["summary"]["raw_total"] == 0:
             await context.bot.send_message(chat_id=user_id, text="⚠️ هیچ گزارشی از ساخت لینک توسط کاربران ثبت نشده است.")
             return
+        overview_text = format_users_report_overview_text(analysis)
+        kb = get_users_report_keyboard(filters)
+        try:
+            await query.edit_message_text(overview_text, reply_markup=kb, parse_mode='HTML', disable_web_page_preview=True)
+        except Exception:
+            await context.bot.send_message(chat_id=user_id, text=overview_text, reply_markup=kb, parse_mode='HTML', disable_web_page_preview=True)
 
-        users_data = {}
-        for item in raw_logs:
+    elif data.startswith("urep_period_"):
+        period = data.replace("urep_period_", "", 1)
+        if period in ('all', 'today', '7d', '30d'):
+            context.user_data['users_rep_period'] = period
+        filters = get_user_report_filters(context.user_data)
+        analysis = await load_and_analyze_user_links(filters=filters)
+        try:
+            await query.edit_message_text(
+                format_users_report_overview_text(analysis),
+                reply_markup=get_users_report_keyboard(filters),
+                parse_mode='HTML',
+                disable_web_page_preview=True
+            )
+        except Exception:
+            pass
+
+    elif data == "urep_cycle_status":
+        cur = context.user_data.get('users_rep_status', 'all')
+        order = ['all', 'active', 'inactive']
+        nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else 'all'
+        context.user_data['users_rep_status'] = nxt
+        filters = get_user_report_filters(context.user_data)
+        analysis = await load_and_analyze_user_links(filters=filters)
+        try:
+            await query.edit_message_text(
+                format_users_report_overview_text(analysis),
+                reply_markup=get_users_report_keyboard(filters),
+                parse_mode='HTML',
+                disable_web_page_preview=True
+            )
+        except Exception:
+            pass
+
+    elif data == "urep_toggle_dedup":
+        context.user_data['users_rep_dedup'] = not bool(context.user_data.get('users_rep_dedup', False))
+        filters = get_user_report_filters(context.user_data)
+        analysis = await load_and_analyze_user_links(filters=filters)
+        try:
+            await query.edit_message_text(
+                format_users_report_overview_text(analysis),
+                reply_markup=get_users_report_keyboard(filters),
+                parse_mode='HTML',
+                disable_web_page_preview=True
+            )
+        except Exception:
+            pass
+
+    elif data in ("urep_exp_txt", "urep_exp_links", "urep_exp_csv", "urep_exp_json", "urep_exp_zip"):
+        filters = get_user_report_filters(context.user_data)
+        analysis = await load_and_analyze_user_links(filters=filters)
+        if analysis["summary"]["total_links"] == 0:
+            await context.bot.send_message(chat_id=user_id, text="⚠️ با فیلترهای فعلی هیچ لینکی برای ارسال وجود ندارد.")
+            return
+        if data == "urep_exp_txt":
+            file_buf, fname, caption = build_user_links_txt(analysis)
+        elif data == "urep_exp_links":
+            file_buf, fname, caption = build_user_links_only_txt(analysis)
+        elif data == "urep_exp_csv":
+            file_buf, fname, caption = build_user_links_csv(analysis)
+        elif data == "urep_exp_json":
+            file_buf, fname, caption = build_user_links_json(analysis)
+        else:
+            file_buf, fname, caption = build_user_links_zip(analysis)
+        await context.bot.send_document(
+            chat_id=user_id,
+            document=file_buf,
+            filename=fname,
+            caption=caption[:1020],
+            parse_mode='HTML'
+        )
+
+    elif data.startswith("urep_users_"):
+        page_str = data.replace("urep_users_", "", 1)
+        page = int(page_str) if page_str.isdigit() else 0
+        filters = get_user_report_filters(context.user_data)
+        analysis = await load_and_analyze_user_links(filters=filters)
+        if not analysis["users"]:
             try:
-                entry = json.loads(item)
-                uid = entry.get("tg_id")
-                if uid not in users_data:
-                    users_data[uid] = {
-                        "name": entry.get("tg_name", "نامشخص"),
-                        "username": entry.get("tg_user", ""),
-                        "links": []
-                    }
-                users_data[uid]["links"].append(entry)
+                await query.edit_message_text(
+                    "⚠️ با فیلترهای فعلی کاربری برای نمایش یافت نشد.",
+                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت به گزارش کاربران", callback_data="admin_users_report")]])
+                )
             except Exception:
                 pass
+            return
+        labels = format_user_report_filter_labels(filters)
+        text = (
+            "👤 <b>انتخاب کاربر برای مشاهده و دریافت لینک‌ها</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"🔎 فیلتر فعلی: {labels['period']} • {labels['status']} • {labels['dedup']}\n"
+            f"👥 تعداد کاربران منطبق: <code>{len(analysis['users'])}</code>"
+        )
+        try:
+            await query.edit_message_text(text, reply_markup=build_user_list_keyboard(analysis["users"], page), parse_mode='HTML')
+        except Exception:
+            pass
 
-        report_text = "📊 گزارش جامع ساخت لینک کاربران:\n\n"
-        for uid, udata in users_data.items():
-            uname_str = f" (@{udata['username']})" if udata['username'] else ""
-            report_text += f"👤 کاربر: {udata['name']}{uname_str}\n🆔 آیدی: {uid}\n🔢 تعداد کل لینک‌ها: {len(udata['links'])}\n------------------------------------\n"
+    elif data.startswith("urep_user_"):
+        target_uid = data.replace("urep_user_", "", 1)
+        filters = get_user_report_filters(context.user_data)
+        analysis = await load_and_analyze_user_links(filters=filters, target_tg_id=target_uid)
+        if not analysis["users"]:
+            try:
+                await query.edit_message_text(
+                    "⚠️ با فیلترهای فعلی لینکی برای این کاربر یافت نشد.",
+                    reply_markup=InlineKeyboardMarkup([
+                        [InlineKeyboardButton("👤 لیست کاربران", callback_data="urep_users_0")],
+                        [InlineKeyboardButton("🔙 منوی گزارش", callback_data="admin_users_report")],
+                    ])
+                )
+            except Exception:
+                pass
+            return
+        u = analysis["users"][0]
+        try:
+            await query.edit_message_text(
+                format_single_user_card_text(u, filters),
+                reply_markup=get_single_user_keyboard(u["tg_id"]),
+                parse_mode='HTML',
+                disable_web_page_preview=True
+            )
+        except Exception:
+            pass
 
-        file_out = io.BytesIO(report_text.encode('utf-8'))
-        await context.bot.send_document(chat_id=user_id, document=file_out, filename=f"Users_Summary_{int(time.time())}.txt", caption="📊 گزارش خلاصه کارکرد کاربران")
+    elif data.startswith("urep_uexp_"):
+        rest = data.replace("urep_uexp_", "", 1)
+        parts = rest.split("_", 1)
+        if len(parts) != 2:
+            return
+        fmt, target_uid = parts[0], parts[1]
+        filters = get_user_report_filters(context.user_data)
+        analysis = await load_and_analyze_user_links(filters=filters, target_tg_id=target_uid)
+        if not analysis["users"]:
+            await context.bot.send_message(chat_id=user_id, text="⚠️ با فیلترهای فعلی لینکی برای این کاربر یافت نشد.")
+            return
+        u = analysis["users"][0]
+        if fmt == "send":
+            msg_lines = [
+                f"📨 <b>لینک‌های ساخته‌شده توسط {html.escape(u['name'])}</b> (<code>{u['total']}</code> مورد)",
+                "━━━━━━━━━━━━━━━━━━━━"
+            ]
+            for i, rec in enumerate(u["links"], 1):
+                st_icon = "✅" if rec["is_active"] else "❌"
+                tag_part = f" | 🏷 {html.escape(rec['tag'])}" if rec["tag"] else ""
+                msg_lines.append(
+                    f"{i}. {st_icon} <code>{html.escape(rec['phone'])}</code> ({html.escape(rec['created_at'] or '-')}){tag_part}\n"
+                    f"{html.escape(rec['link'])}"
+                )
+            full_msg = "\n\n".join(msg_lines)
+            if len(full_msg) <= 3900:
+                await context.bot.send_message(chat_id=user_id, text=full_msg, parse_mode='HTML', disable_web_page_preview=True)
+            else:
+                file_buf, fname, caption = build_user_links_txt(analysis, scope_user=u)
+                await context.bot.send_document(chat_id=user_id, document=file_buf, filename=fname, caption=caption[:1020], parse_mode='HTML')
+        elif fmt == "txt":
+            file_buf, fname, caption = build_user_links_txt(analysis, scope_user=u)
+            await context.bot.send_document(chat_id=user_id, document=file_buf, filename=fname, caption=caption[:1020], parse_mode='HTML')
+        elif fmt == "links":
+            file_buf, fname, caption = build_user_links_only_txt(analysis, scope_user=u)
+            await context.bot.send_document(chat_id=user_id, document=file_buf, filename=fname, caption=caption[:1020], parse_mode='HTML')
+        elif fmt == "csv":
+            file_buf, fname, caption = build_user_links_csv(analysis, scope_user=u)
+            await context.bot.send_document(chat_id=user_id, document=file_buf, filename=fname, caption=caption[:1020], parse_mode='HTML')
+        elif fmt == "json":
+            file_buf, fname, caption = build_user_links_json(analysis, scope_user=u)
+            await context.bot.send_document(chat_id=user_id, document=file_buf, filename=fname, caption=caption[:1020], parse_mode='HTML')
 
     elif data == "admin_refresh_and_revive":
         acc_keys = await redis_client.keys("account:*")
@@ -4944,7 +5745,16 @@ async def generate_and_send_link(update: Update, context: ContextTypes.DEFAULT_T
     context.user_data['session_links'].append({"phone": phone, "link": final_url})
 
     tg_user = update.effective_user
-    log_entry = {"tg_id": tg_user.id, "tg_name": tg_user.full_name or "نامشخص", "tg_user": tg_user.username or "", "phone": phone, "link": final_url, "created_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+    active_tag_name = context.user_data.get('active_tag_name') or ""
+    log_entry = {
+        "tg_id": tg_user.id,
+        "tg_name": tg_user.full_name or "نامشخص",
+        "tg_user": tg_user.username or "",
+        "phone": phone,
+        "link": final_url,
+        "tag": active_tag_name,
+        "created_at": time.strftime("%Y-%m-%d %H:%M:%S")
+    }
     await redis_client.rpush("global_link_logs", json.dumps(log_entry, ensure_ascii=False))
 
     count = len(context.user_data['session_links'])
@@ -4989,7 +5799,7 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
 # راه‌اندازی اصلی
 # ==========================================
 CALLBACK_PATTERN = (
-    r"^(admin_|auth_|batch_|addr_preset_|request_bot_access$|main_menu$|"
+    r"^(admin_|auth_|batch_|addr_preset_|urep_|request_bot_access$|main_menu$|"
     r"admin_panel$|finish_link_creation$|my_tags$|show_tag_)"
 )
 
